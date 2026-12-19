@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bloom and Devour</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { font-family: "Courier New", Courier, monospace; color: #39ff14; }
+
+  #rain { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 0; }
+
+  .scanlines {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: repeating-linear-gradient(to bottom,
+      rgba(0,0,0,0) 0px, rgba(0,0,0,0) 2px, rgba(0,0,0,0.28) 3px);
+  }
+
+  .stage {
+    position: relative; z-index: 1; height: 100%;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 16px;
+  }
+
+  #screen {
+    padding: 10px; background: #000;
+    border: 2px solid #39ff14;
+    box-shadow: 0 0 18px rgba(57,255,20,0.55), inset 0 0 30px rgba(57,255,20,0.15);
+  }
+  #screen.off { animation: crtOff 0.9s ease-in forwards; }
+  @keyframes crtOff {
+    0%   { transform: scale(1, 1);       filter: brightness(1); opacity: 1; }
+    50%  { transform: scale(1, 0.02);    filter: brightness(3); opacity: 1; }
+    100% { transform: scale(0.02, 0.02); filter: brightness(5); opacity: 0; }
+  }
+
+  #art { display: block; width: min(86vw, 500px); height: auto; }
+
+  #status {
+    min-height: 1.4em; font-size: 15px; letter-spacing: 2px;
+    text-shadow: 0 0 6px #39ff14;
+  }
+
+  button {
+    background: transparent; color: #39ff14;
+    border: 2px solid #39ff14; padding: 12px 28px;
+    font: inherit; font-size: 18px; letter-spacing: 4px; cursor: pointer;
+    text-shadow: 0 0 6px #39ff14;
+    box-shadow: 0 0 14px rgba(255,63,164,0.35);
+    transition: background 0.2s, color 0.2s, border-color 0.2s;
+  }
+  button:hover:not(:disabled) {
+    background: #ff3fa4; border-color: #ff3fa4; color: #000;
+  }
+  button:disabled { opacity: 0.4; cursor: default; }
+</style>
+</head>
+<body>
+<canvas id="rain"></canvas>
+<div class="scanlines"></div>
+
+<div class="stage">
+  <div id="screen"><canvas id="art"></canvas></div>
+  <div id="status">&gt; press to plant a seed</div>
+  <button id="btn">PRESS TO BLOOM</button>
+</div>
+
+<script>
+  // ---------- settings ----------
+  const CELL = 10, GW = 48, GH = 30;          // pixel grid
+  const SKULL_Y = 4;
+  const GROW_MS = 2600, PAUSE_MS = 700, EAT_MS = 3600, CHEW_MS = 900;
+
+  const COL = {
+    petal: '#ff3fa4', petalDark: '#c2185b', center: '#ffd1ea',
+    stem: '#39ff14', leaf: '#00c853', leafDark: '#0a7d33',
+    skull: '#f5f5f5', shade: '#cfcfcf', frame: '#0a0a0a',
+    lens: '#0b3d1c', glint: '#8dff6b', nose: '#555555', socket: '#111111'
+  };
+
+  const STATUS = {
+    idle:  '> press to plant a seed',
+    grow:  '> seed sprouting...',
+    pause: '> bloom complete',
+    eat:   '> WARNING: visitor detected',
+    chew:  '> ...crunch...',
+    off:   '> shutting down',
+    dead:  '> signal lost'
+  };
+
+  // ---------- elements ----------
+  const art = document.getElementById('art');
+  art.width = GW * CELL;
+  art.height = GH * CELL;
+  const ctx = art.getContext('2d');
+  const screenEl = document.getElementById('screen');
+  const statusEl = document.getElementById('status');
+  const btn = document.getElementById('btn');
+
+  function px(x, y, c) {
+    ctx.fillStyle = c;
+    ctx.fillRect(x * CELL, y * CELL, CELL, CELL);
+  }
+
+  // ---------- flower (pixel cells, each with a growth time "o" 0..1) ----------
+  const FX = 14, FY = 11;
+  const flower = [];
+
+  // head: five-petal shape
+  for (let y = FY - 7; y <= FY + 7; y++) {
+    for (let x = FX - 7; x <= FX + 7; x++) {
+      const dx = x - FX, dy = y - FY;
+      const r = Math.hypot(dx, dy);
+      if (r > 7) continue;
+      const th = Math.atan2(dy, dx);
+      const maxR = 2.6 + 3.2 * Math.pow(Math.abs(Math.cos(2.5 * th)), 0.8);
+      if (r > maxR) continue;
+      const c = r <= 1.5 ? COL.center : (r > maxR * 0.72 ? COL.petalDark : COL.petal);
+      flower.push({ x, y, c, o: 0.3 + 0.5 * (r / 7), alive: true });
+    }
+  }
+
+  // stem: grows from the ground upward
+  const STEM_TOP = FY + 6;
+  for (let y = STEM_TOP; y < GH; y++) {
+    flower.push({
+      x: FX, y,
+      c: y % 4 === 0 ? COL.leafDark : COL.stem,
+      o: 0.3 * (GH - 1 - y) / (GH - 1 - STEM_TOP),
+      alive: true
+    });
+  }
+
+  // leaves: appear last
+  const leafL = [[-1,0],[-2,0],[-2,-1],[-3,-1],[-3,-2],[-4,-2]];
+  const leafR = [[1,0],[2,0],[2,-1],[3,-1],[3,-2],[4,-2]];
+  leafL.forEach(([dx, dy], i) => flower.push({
+    x: FX + dx, y: 24 + dy, c: i % 2 ? COL.leaf : COL.leafDark,
+    o: 0.8 + 0.2 * i / 6, alive: true
+  }));
+  leafR.forEach(([dx, dy], i) => flower.push({
+    x: FX + dx, y: 21 + dy, c: i % 2 ? COL.leaf : COL.leafDark,
+    o: 0.8 + 0.2 * i / 6, alive: true
+  }));
+
+  function drawFlower(p) {
+    for (const f of flower) {
+      if (f.alive && f.o <= p) px(f.x, f.y, f.c);
+    }
+  }
+
+  function eatUnder(limitX) {
+    for (const f of flower) if (f.x >= limitX) f.alive = false;
+  }
+
+  // ---------- skull (20 x 20 local grid, with glasses) ----------
+  function headColor(x, y) {
+    if (y < 0 || y > 11) return null;
+
+    const inLeft  = x >= 3 && x <= 8  && y >= 6 && y <= 9;
+    const inRight = x >= 11 && x <= 16 && y >= 6 && y <= 9;
+    if (inLeft || inRight) {
+      const rim = x === 3 || x === 8 || x === 11 || x === 16 || y === 6 || y === 9;
+      if (rim) return COL.frame;
+      return (x === 4 && y === 7) ? COL.glint : COL.lens;
+    }
+    if (x >= 9 && x <= 10 && y === 7) return COL.frame;           // bridge
+    if (x >= 9 && x <= 10 && (y === 10 || y === 11)) return COL.nose;
+
+    const dx = (x - 9.5) / 8.5, dy = (y - 5.5) / 6.5;
+    const d = dx * dx + dy * dy;
+    if (d > 1) return null;
+    return d > 0.62 ? COL.shade : COL.skull;
+  }
+
+  function jawColor(x, y) {
+    if (y < 12 || y > 17 || x < 4 || x > 15) return null;
+    if (y >= 14 && x >= 5 && x <= 14 && x % 2 === 1) return COL.socket; // teeth gaps
+    return COL.skull;
+  }
+
+  function skullPixel(x, y, drop) {
+    if (y >= 12) {
+      if (y < 12 + drop) return (x >= 4 && x <= 15) ? COL.socket : null; // open mouth
+      return jawColor(x, y - drop);
+    }
+    return headColor(x, y);
+  }
+
+  function drawSkull(sx, sy, drop) {
+    for (let y = 0; y < 20; y++) {
+      for (let x = 0; x < 20; x++) {
+        const c = skullPixel(x, y, drop);
+        if (!c) continue;
+        const gx = sx + x, gy = sy + y;
+        if (gx < 0 || gx >= GW || gy < 0 || gy >= GH) continue;
+        px(gx, gy, c);
+      }
+    }
+  }
+
+  // ---------- matrix rain background ----------
+  const rain = document.getElementById('rain');
+  const rc = rain.getContext('2d');
+  const GLYPHS = 'ｱｲｳｴｵｶｷｸｹｺｻｼｽｾﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎ0123456789';
+  let cols = 0, drops = [];
+
+  function resizeRain() {
+    rain.width = innerWidth;
+    rain.height = innerHeight;
+    cols = Math.ceil(rain.width / 16);
+    drops = Array.from({ length: cols }, () => Math.random() * (rain.height / 16));
+  }
+
+  function drawRain() {
+    rc.fillStyle = 'rgba(0,0,0,0.09)';
+    rc.fillRect(0, 0, rain.width, rain.height);
+    rc.font = '16px "Courier New", monospace';
+    for (let i = 0; i < cols; i++) {
+      const ch = GLYPHS[Math.floor(Math.random() * GLYPHS.length)];
+      const y = drops[i] * 16;
+      rc.fillStyle = Math.random() < 0.01 ? '#ff3fa4' : (Math.random() < 0.03 ? '#d9ffd0' : '#1fa62a');
+      rc.fillText(ch, i * 16, y);
+      if (y > rain.height && Math.random() > 0.975) drops[i] = 0;
+      drops[i] += 1;
+    }
+  }
+
+  resizeRain();
+  window.addEventListener('resize', resizeRain);
+  setInterval(drawRain, 50);
+
+  // ---------- state machine ----------
+  let phase = 'idle';
+  let t0 = performance.now();
+  let skullX = 50, jawDrop = 0, lastChomp = 0;
+
+  function changePhase(name) {
+    phase = name;
+    t0 = performance.now();
+    statusEl.textContent = STATUS[name];
+    if (name === 'off') {
+      jawDrop = 0;
+      screenEl.classList.add('off');   // CSS shutdown animation
+    }
+  }
+
+  function start() {
+    screenEl.classList.remove('off');
+    flower.forEach(f => f.alive = true);
+    skullX = 50; jawDrop = 0; lastChomp = 0;
+    btn.disabled = true;
+    btn.textContent = 'BLOOMING...';
+    changePhase('grow');
+  }
+
+  screenEl.addEventListener('animationend', e => {
+    if (e.animationName !== 'crtOff') return;
+    phase = 'dead';
+    statusEl.textContent = STATUS.dead;
+    btn.disabled = false;
+    btn.textContent = 'REBOOT';
+  });
+
+  btn.addEventListener('click', () => {
+    if (phase === 'idle' || phase === 'dead') start();
+  });
+
+  function frame() {
+    requestAnimationFrame(frame);
+    const now = performance.now();
+    const t = now - t0;
+
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, art.width, art.height);
+
+    switch (phase) {
+      case 'idle':
+        if (Math.floor(now / 500) % 2 === 0) px(FX, FY, COL.center); // blinking seed
+        break;
+
+      case 'grow':
+        drawFlower(Math.min(t / GROW_MS, 1));
+        if (t >= GROW_MS) changePhase('pause');
+        break;
+
+      case 'pause':
+        drawFlower(1);
+        if (t >= PAUSE_MS) changePhase('eat');
+        break;
+
+      case 'eat': {
+        const p = Math.min(t / EAT_MS, 1);
+        skullX = Math.round(50 - 47 * p);          // slides in from the right, across the flower
+        if (now - lastChomp > 200) { jawDrop = jawDrop ? 0 : 2; lastChomp = now; }
+        eatUnder(skullX + 3);
+        drawFlower(1);
+        drawSkull(skullX, SKULL_Y, jawDrop);
+        if (p >= 1) changePhase('chew');
+        break;
+      }
+
+      case 'chew':
+        if (now - lastChomp > 200) { jawDrop = jawDrop ? 0 : 2; lastChomp = now; }
+        drawSkull(skullX, SKULL_Y, jawDrop);
+        if (t >= CHEW_MS) changePhase('off');
+        break;
+
+      case 'off':
+        drawSkull(skullX, SKULL_Y, 0);
+        break;
+
+      default: // 'dead' – screen is switched off
+        break;
+    }
+  }
+
+  requestAnimationFrame(frame);
+</script>
+</body>
+</html>
